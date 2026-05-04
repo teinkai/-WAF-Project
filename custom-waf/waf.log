@@ -1,0 +1,2 @@
+[2026-05-04T16:34:44Z] BLOCKED | IP=127.0.0.1 | Rule=SQLi-001 (SQL Injection - OR-based bypass) | Path=/vulnerabilities/sqli/?id=1%27+OR+%271%27%3D%271&Submit=Submit | Payload="id=1' OR '1'='1&Submit=Submit"
+[2026-05-04T16:38:43Z] BLOCKED | IP=127.0.0.1 | Rule=XSS-001 (XSS - script tag injection) | Path=/vulnerabilities/xss_r/?name=%3Cscript%3Ealert%28%27XSS%27%29%3C%2Fscript%3E | Payload="name=<script>alert('XSS')</script>"
