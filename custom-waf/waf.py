@@ -106,7 +106,7 @@ class WAFHandler(http.server.BaseHTTPRequestHandler):
                 resp_body = resp.read()
                 self.send_response(resp.status)
                 for key, val in resp.headers.items():
-                    if key.lower() in ("transfer-encoding", "connection"):
+                    if key.lower() in ("transfer-encoding", "connection", "content-length"):
                         continue
                     self.send_header(key, val)
                 self.send_header("Content-Length", str(len(resp_body)))
