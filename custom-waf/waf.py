@@ -5,37 +5,32 @@ import urllib.error
 import logging
 import os
 from datetime import datetime, timezone
-from rules import inspect
+from rules import check_request
 
-WAF_HOST   = "0.0.0.0"
-WAF_PORT   = 9000
-TARGET_URL = "http://localhost:8080"
-BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
-LOG_FILE   = os.path.join(BASE_DIR, "waf.log")
+# config
+WAF_HOST = "0.0.0.0"
+WAF_PORT = 9000
+TARGET = "http://localhost:8080"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LOG_FILE = os.path.join(BASE_DIR, "waf.log")
 BLOCK_PAGE = os.path.join(BASE_DIR, "block_page.html")
 
 logging.basicConfig(
     filename=LOG_FILE,
     level=logging.INFO,
     format="%(message)s",
-    encoding="utf-8",
+    encoding="utf-8"
 )
 
-with open(BLOCK_PAGE, "rb") as fh:
-    BLOCK_HTML = fh.read()
+with open(BLOCK_PAGE, "rb") as f:
+    BLOCK_HTML = f.read()
 
 
-def log_block(client_ip: str, rule: dict, payload: str, path: str) -> None:
-    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    entry = (
-        f"[{timestamp}] BLOCKED | "
-        f"IP={client_ip} | "
-        f"Rule={rule['id']} ({rule['name']}) | "
-        f"Path={path} | "
-        f"Payload={repr(payload[:300])}"
-    )
-    logging.info(entry)
-    print(entry)
+def write_log(ip, rule, payload, path):
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    line = f"[{ts}] BLOCKED | IP={ip} | Rule={rule['id']} ({rule['name']}) | Path={path} | Payload={repr(payload[:300])}"
+    logging.info(line)
+    print(line)
 
 
 class WAFHandler(http.server.BaseHTTPRequestHandler):
@@ -43,63 +38,60 @@ class WAFHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
-    def _client_ip(self) -> str:
+    def get_client_ip(self):
         forwarded = self.headers.get("X-Forwarded-For", "")
         if forwarded:
             return forwarded.split(",")[0].strip()
         return self.client_address[0]
 
-    def _read_body(self) -> bytes:
+    def read_body(self):
         length = int(self.headers.get("Content-Length", 0))
         if length > 0:
             return self.rfile.read(length)
         return b""
 
-    def _parts(self, body: bytes) -> list[tuple[str, str]]:
+    def get_parts(self, body):
         parts = []
+
+        # check the URI
         parts.append(("URI", self.path))
 
         parsed = urllib.parse.urlparse(self.path)
         if parsed.query:
             parts.append(("QUERY", urllib.parse.unquote_plus(parsed.query)))
 
-        for header in ("User-Agent", "Referer", "Cookie", "X-Forwarded-For"):
-            value = self.headers.get(header, "")
-            if value:
-                parts.append((f"HEADER:{header}", value))
+        # check some headers
+        for h in ("User-Agent", "Referer", "Cookie"):
+            val = self.headers.get(h, "")
+            if val:
+                parts.append((h, val))
 
+        # check POST body
         if body:
-            decoded = urllib.parse.unquote_plus(
-                body.decode("utf-8", errors="replace")
-            )
+            decoded = urllib.parse.unquote_plus(body.decode("utf-8", errors="replace"))
             parts.append(("BODY", decoded))
 
         return parts
 
-    def _block(self, rule: dict, payload: str) -> None:
-        log_block(self._client_ip(), rule, payload, self.path)
+    def block_request(self, rule, payload):
+        write_log(self.get_client_ip(), rule, payload, self.path)
         self.send_response(403)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(BLOCK_HTML)))
-        self.send_header("X-WAF-Rule", rule["id"])
         self.end_headers()
         self.wfile.write(BLOCK_HTML)
 
-    def _forward(self, body: bytes) -> None:
-        target = TARGET_URL + self.path
+    def forward_request(self, body):
+        url = TARGET + self.path
+
         headers = {}
         for key, val in self.headers.items():
-            if key.lower() == "host":
+            if key.lower() in ("host", "content-length"):
                 continue
             headers[key] = val
-        headers["Host"] = urllib.parse.urlparse(TARGET_URL).netloc
+        headers["Host"] = "localhost:8080"
 
-        req = urllib.request.Request(
-            target,
-            data=body if body else None,
-            headers=headers,
-            method=self.command,
-        )
+        req = urllib.request.Request(url, data=body if body else None, headers=headers, method=self.command)
 
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
@@ -113,41 +105,49 @@ class WAFHandler(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(resp_body)
 
-        except urllib.error.HTTPError as exc:
-            body_err = exc.read()
-            self.send_response(exc.code)
+        except urllib.error.HTTPError as e:
+            self.send_response(e.code)
             self.end_headers()
-            self.wfile.write(body_err)
+            self.wfile.write(e.read())
 
-        except Exception as exc:
+        except Exception as e:
             self.send_response(502)
             self.end_headers()
-            self.wfile.write(f"502 Bad Gateway: {exc}".encode())
+            self.wfile.write(f"502 error: {e}".encode())
 
-    def _handle(self) -> None:
-        body = self._read_body()
-        for label, value in self._parts(body):
-            rule = inspect(value)
-            if rule:
-                self._block(rule, value)
+    def handle_request(self):
+        body = self.read_body()
+        for label, value in self.get_parts(body):
+            matched_rule = check_request(value)
+            if matched_rule:
+                self.block_request(matched_rule, value)
                 return
-        self._forward(body)
+        self.forward_request(body)
 
-    def do_GET(self):    self._handle()
-    def do_POST(self):   self._handle()
-    def do_PUT(self):    self._handle()
-    def do_DELETE(self): self._handle()
-    def do_HEAD(self):   self._handle()
+    def do_GET(self):
+        self.handle_request()
+
+    def do_POST(self):
+        self.handle_request()
+
+    def do_PUT(self):
+        self.handle_request()
+
+    def do_DELETE(self):
+        self.handle_request()
+
+    def do_HEAD(self):
+        self.handle_request()
 
 
 if __name__ == "__main__":
-    print(f"[WAF] Starting on http://{WAF_HOST}:{WAF_PORT}")
-    print(f"[WAF] Forwarding clean traffic → {TARGET_URL}")
-    print(f"[WAF] Log file → {LOG_FILE}")
-    print(f"[WAF] Press Ctrl+C to stop\n")
+    print(f"WAF running on port {WAF_PORT}")
+    print(f"Forwarding to {TARGET}")
+    print(f"Logs saved to {LOG_FILE}")
+    print("Press Ctrl+C to stop")
 
     server = http.server.HTTPServer((WAF_HOST, WAF_PORT), WAFHandler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\n[WAF] Stopped.")
+        print("WAF stopped.")
